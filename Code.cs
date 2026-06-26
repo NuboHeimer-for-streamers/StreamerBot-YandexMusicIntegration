@@ -167,6 +167,9 @@ public class YandexMusicControlInternal
 
     private const int DelayedRefreshIntervalMs = 500;
     private const int DelayedRefreshPollCount = 6;
+    /// <summary>После Dislike Яндекс.Музыка сама переключает трек — опрашиваем DOM в течение этого окна.</summary>
+    private const int DislikeTrackChangeRefreshTimeoutMs = 3000;
+    private const int DislikeTrackChangeRefreshIntervalMs = 500;
     /// <summary>Запускать первый запрос к CDP за столько мс до конца трека, чтобы ответ успел прийти к моменту смены (RTT CDP может быть 4–10 с).</summary>
     private const int TrackEndLeadTimeMs = 10000;
     /// <summary>Если по таймеру конца трека пришёл ещё старый трек — повторять опрос через столько мс, пока не увидим смену.</summary>
@@ -176,6 +179,8 @@ public class YandexMusicControlInternal
     private static Timer _trackInfoTimer;
     private static Timer _delayedRefreshTimer;
     private static int _delayedRefreshCount;
+    private static int _delayedRefreshPollCountMax = DelayedRefreshPollCount;
+    private static int _delayedRefreshIntervalMs = DelayedRefreshIntervalMs;
     private static string _lastTrackArtist;
     private static string _lastTrackTitle;
     private static IInlineInvokeProxy _cphForPolling;
@@ -267,8 +272,8 @@ public class YandexMusicControlInternal
             if (data == null)
             {
                 _delayedRefreshCount++;
-                if (_delayedRefreshCount < DelayedRefreshPollCount)
-                    _delayedRefreshTimer?.Change(DelayedRefreshIntervalMs, Timeout.Infinite);
+                if (_delayedRefreshCount < _delayedRefreshPollCountMax)
+                    _delayedRefreshTimer?.Change(_delayedRefreshIntervalMs, Timeout.Infinite);
                 return;
             }
             var remainingMs = data.Value.remainingMs;
@@ -293,18 +298,20 @@ public class YandexMusicControlInternal
                 _trackInfoTimer?.Change(GetTrackEndTimerDelayFromUtcMs(), Timeout.Infinite);
             }
             _delayedRefreshCount++;
-            if (!changed && _delayedRefreshCount < DelayedRefreshPollCount)
-                _delayedRefreshTimer?.Change(DelayedRefreshIntervalMs, Timeout.Infinite);
+            if (!changed && _delayedRefreshCount < _delayedRefreshPollCountMax)
+                _delayedRefreshTimer?.Change(_delayedRefreshIntervalMs, Timeout.Infinite);
         }
     }
 
-    private static void ScheduleDelayedRefreshPolling()
+    private static void ScheduleDelayedRefreshPolling(int? pollCountMax = null, int? intervalMs = null)
     {
         _delayedRefreshCount = 0;
+        _delayedRefreshPollCountMax = pollCountMax ?? DelayedRefreshPollCount;
+        _delayedRefreshIntervalMs = intervalMs ?? DelayedRefreshIntervalMs;
         if (_delayedRefreshTimer == null)
-            _delayedRefreshTimer = new Timer(OnDelayedRefreshTimer, null, DelayedRefreshIntervalMs, Timeout.Infinite);
+            _delayedRefreshTimer = new Timer(OnDelayedRefreshTimer, null, _delayedRefreshIntervalMs, Timeout.Infinite);
         else
-            _delayedRefreshTimer.Change(DelayedRefreshIntervalMs, Timeout.Infinite);
+            _delayedRefreshTimer.Change(_delayedRefreshIntervalMs, Timeout.Infinite);
     }
 
     private static int ParseTimeToSeconds(string timeStr)
@@ -371,8 +378,8 @@ public class YandexMusicControlInternal
         }
     }
 
-    /// <summary>После смены трека (Next или Previous): получает трек+время, сохраняет в Global, при смене вызывает YM Track Changed, при воспроизведении перезапускает таймер.</summary>
-    private static void RefreshTrackInfoAndTimerAfterSeek(IInlineInvokeProxy CPH, ClientWebSocket ws, CancellationToken ct)
+    /// <summary>После смены трека (Next, Previous или Dislike): получает трек+время, сохраняет в Global, при смене вызывает YM Track Changed, при воспроизведении перезапускает таймер.</summary>
+    private static void RefreshTrackInfoAndTimerAfterSeek(IInlineInvokeProxy CPH, ClientWebSocket ws, CancellationToken ct, int? delayedRefreshTimeoutMs = null)
     {
         var value = GetTrackInfoAndTimeFromPage(ws, ct);
         if (value == null || !(value.success ?? false)) return;
@@ -411,7 +418,15 @@ public class YandexMusicControlInternal
             if (_trackInfoTimer != null)
                 _trackInfoTimer.Change(Timeout.Infinite, Timeout.Infinite);
         }
-        ScheduleDelayedRefreshPolling();
+        if (delayedRefreshTimeoutMs.HasValue)
+        {
+            int pollCount = Math.Max(1, delayedRefreshTimeoutMs.Value / DislikeTrackChangeRefreshIntervalMs);
+            ScheduleDelayedRefreshPolling(pollCount, DislikeTrackChangeRefreshIntervalMs);
+        }
+        else
+        {
+            ScheduleDelayedRefreshPolling();
+        }
     }
 
     /// <summary>Подключается к CDP, получает трек + время без записи в Global. Возвращает null при ошибке.</summary>
@@ -783,7 +798,10 @@ public class YandexMusicControlInternal
                     return false;
                 }
                 logger.Info("Подключение к CDP установлено");
-                return ExecuteDislike(CPH, ws, cts.Token);
+                var result = ExecuteDislike(CPH, ws, cts.Token);
+                if (result)
+                    RefreshTrackInfoAndTimerAfterSeek(CPH, ws, cts.Token, DislikeTrackChangeRefreshTimeoutMs);
+                return result;
             }
             finally
             {
